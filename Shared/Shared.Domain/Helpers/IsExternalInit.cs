@@ -1,3 +1,3 @@
-﻿namespace System.Runtime.CompilerServices;
+﻿namespace Shared.Domain.Helpers;
 
 internal static class IsExternalInit { }

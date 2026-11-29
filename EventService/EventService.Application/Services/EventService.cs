@@ -1,17 +1,30 @@
 ﻿using AutoMapper;
 using EventService.Application.Abstractions.Persistence.Repositories;
 using EventService.Application.Abstractions.Services;
+using EventService.Application.Abstractions.Services.Caching;
+using EventService.Application.Caching;
 using EventService.Application.Dtos.Events;
+using EventService.Application.Options;
 using EventService.Application.Requests.Events;
 using EventService.Domain.Entities;
+using Microsoft.Extensions.Options;
 using Shared.Application.Abstractions.Persistence;
 using Shared.Application.Dtos;
 using Shared.Domain.Exceptions;
 
 namespace EventService.Application.Services;
 
-public class EventService(IEventRepository repository, IUnitOfWork unitOfWork, IMapper mapper) : IEventService
+public class EventService(
+    IEventRepository repository,
+    IUnitOfWork unitOfWork,
+    IMapper mapper,
+    ICacheService cache,
+    IOptions<CacheOptions> cacheOptions) : IEventService
 {
+    private const int TopEventsCount = 10;
+
+    private readonly CacheOptions _cache = cacheOptions.Value;
+
     public async Task<PaginatedResult<EventDto>> GetEventsAsync(
         EventFilter filter, CancellationToken cancellationToken = default)
     {
@@ -25,16 +38,42 @@ public class EventService(IEventRepository repository, IUnitOfWork unitOfWork, I
 
         return new PaginatedResult<EventDto>(items, filter.Page, data.Count, totalPages, totalCount);
     }
-
+    
     public async Task<EventDto> GetEventAsync(Guid id, CancellationToken cancellationToken = default)
     {
+        var key = CacheKeys.Event(id);
+
+        var cached = await cache.GetAsync<EventDto>(key, cancellationToken);
+        if (cached is not null)
+        {
+            return cached;
+        }
+
         var data = await repository.GetByIdAsync(id, cancellationToken);
         if (data == null)
         {
             throw new NotFoundException($"Event with id {id} not found");
         }
 
-        return mapper.Map<EventDto>(data);
+        var dto = mapper.Map<EventDto>(data);
+        await cache.SetAsync(key, dto, _cache.EventTtl, cancellationToken);
+
+        return dto;
+    }
+    
+    public async Task<IReadOnlyList<EventDto>> GetTopEventsAsync(CancellationToken cancellationToken = default)
+    {
+        var cached = await cache.GetAsync<List<EventDto>>(CacheKeys.TopEvents, cancellationToken);
+        if (cached is not null)
+        {
+            return cached;
+        }
+
+        var data = await repository.GetTopAsync(TopEventsCount, cancellationToken);
+        var dtos = mapper.Map<List<EventDto>>(data);
+        await cache.SetAsync(CacheKeys.TopEvents, dtos, _cache.TopEventsTtl, cancellationToken);
+
+        return dtos;
     }
 
     public async Task<EventDto> CreateEventAsync(CreateEventRequest request,
@@ -59,6 +98,8 @@ public class EventService(IEventRepository repository, IUnitOfWork unitOfWork, I
 
         mapper.Map(request, data);
         await unitOfWork.SaveChangesAsync(cancellationToken);
+        
+        await cache.RemoveAsync(CacheKeys.Event(id), cancellationToken);
 
         return mapper.Map<EventDto>(data);
     }
@@ -73,5 +114,7 @@ public class EventService(IEventRepository repository, IUnitOfWork unitOfWork, I
 
         await repository.RemoveAsync(id, cancellationToken);
         await unitOfWork.SaveChangesAsync(cancellationToken);
+
+        await cache.RemoveAsync(CacheKeys.Event(id), cancellationToken);
     }
 }

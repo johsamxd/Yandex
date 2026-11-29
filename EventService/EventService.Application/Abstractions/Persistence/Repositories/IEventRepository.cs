@@ -9,6 +9,8 @@ public interface IEventRepository
 
     Task<IReadOnlyList<Event>> GetFilteredAsync(EventQuery filter, int page, int pageSize,
         CancellationToken cancellationToken = default);
+    
+    Task<IReadOnlyList<Event>> GetTopAsync(int count, CancellationToken cancellationToken = default);
 
     Task<int> CountAsync(EventQuery filter, CancellationToken cancellationToken = default);
 

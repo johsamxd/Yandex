@@ -1,5 +1,5 @@
-﻿using EventService.Application.Abstractions.Caching;
-using EventService.Application.Abstractions.Persistence.Repositories;
+﻿using EventService.Application.Abstractions.Persistence.Repositories;
+using EventService.Application.Abstractions.Services.Caching;
 using EventService.Application.Options;
 using EventService.Infrastructure.Caching;
 using EventService.Infrastructure.Messaging;

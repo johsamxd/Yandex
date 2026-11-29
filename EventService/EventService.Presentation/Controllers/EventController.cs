@@ -30,13 +30,32 @@ public class EventController(IEventService eventService) : ControllerBase
     }
 
     /// <summary>
+    /// Get top 10 most popular events
+    /// </summary>
+    /// <remarks>
+    /// События с наибольшим процентом проданных мест: (total_seats - available_seats) / total_seats.
+    /// Результат кешируется в Redis по TTL (ключ events:top10).
+    /// </remarks>
+    /// <param name="cancellationToken">Cancellation token</param>
+    /// <response code="200">Returns up to 10 events</response>
+    [HttpGet("top")]
+    [ProducesResponseType(typeof(ApiResponse<IReadOnlyList<EventDto>>), StatusCodes.Status200OK)]
+    public async Task<IActionResult> GetTopEventsAsync(CancellationToken cancellationToken)
+    {
+        var data = await eventService.GetTopEventsAsync(cancellationToken);
+        var response = new ApiResponse<IReadOnlyList<EventDto>>(data);
+
+        return response.ToActionResult();
+    }
+
+    /// <summary>
     /// Get event
     /// </summary>
     /// <param name="id">Event identifier</param>
     /// <param name="cancellationToken">Cancellation token</param>
     /// <response code="200">Returns the event</response>
     /// <response code="404">Event not found</response>
-    [HttpGet("{id}")]
+    [HttpGet("{id:guid}")]
     [ProducesResponseType(typeof(ApiResponse<EventDto>), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ApiResponse<string>), StatusCodes.Status404NotFound)]
     public async Task<IActionResult> GetEventAsync(Guid id, CancellationToken cancellationToken)

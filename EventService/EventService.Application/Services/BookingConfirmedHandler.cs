@@ -1,5 +1,7 @@
 using EventService.Application.Abstractions.Persistence.Repositories;
 using EventService.Application.Abstractions.Services;
+using EventService.Application.Abstractions.Services.Caching;
+using EventService.Application.Caching;
 using EventService.Domain.Entities;
 using Microsoft.Extensions.Logging;
 using Shared.Application.Abstractions.Persistence;
@@ -16,6 +18,7 @@ public class BookingConfirmedHandler(
     IEventRepository eventRepository,
     IProcessedBookingRepository processedBookingRepository,
     IUnitOfWork unitOfWork,
+    ICacheService cache,
     ILogger<BookingConfirmedHandler> logger) : IBookingConfirmedHandler
 {
     public async Task HandleAsync(BookingConfirmed message, CancellationToken cancellationToken = default)
@@ -58,9 +61,9 @@ public class BookingConfirmedHandler(
             BookingId = message.BookingId,
             EventId = message.EventId
         }, cancellationToken);
-
-        // Уменьшение мест и отметка «обработано» сохраняются одной транзакцией SaveChanges
+        
         await unitOfWork.SaveChangesAsync(cancellationToken);
+        await cache.RemoveAsync(CacheKeys.Event(message.EventId), cancellationToken);
 
         logger.LogInformation(
             "Reserved {Seats} seat(s) for event {EventId} (booking {BookingId}); {Available} left",
