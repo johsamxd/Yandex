@@ -4,6 +4,7 @@
 #   user-service    http://localhost:5129/swagger
 #   event-service   http://localhost:5128/swagger
 #   booking-service http://localhost:5130/swagger
+#   redis (кеш Events) доступен только внутри сети Docker: docker exec -it eventapi-redis redis-cli
 #   kafka (с хоста) localhost:9092, базы: users-db 5433, events-db 5434, bookings-db 5435
 
 # Общие настройки JWT: токен выдаёт user-service, а event-service и booking-service его проверяют,
@@ -110,6 +111,16 @@ services:
       timeout: 5s
       retries: 10
 
+  # Кеш сервиса событий (event:{id}, events:top10). Данные не критичны, том не нужен.
+  redis:
+    image: redis:7.2-alpine
+    container_name: eventapi-redis
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
   # ─────────────────────────── Сервисы приложения ───────────────────────────
   user-service:
     build:
@@ -139,12 +150,16 @@ services:
         condition: service_healthy
       kafka:
         condition: service_healthy
+      # Redis — только кеш: сервис работает и без него, поэтому ждём лишь запуска контейнера, а не healthy
+      redis:
+        condition: service_started
     environment:
       <<: *jwt-env
       ASPNETCORE_ENVIRONMENT: Development
       ConnectionStrings__DefaultConnection: Host=events-db;Port=5432;Database=events;Username=postgres;Password=postgres
       Kafka__BootstrapServers: kafka:29092
       Kafka__ConsumerGroup: event-service
+      Redis__ConnectionString: redis:6379
     ports:
       - "5128:8080"
 
