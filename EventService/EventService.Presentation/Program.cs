@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using EventService.Application;
+using EventService.Application.Options;
 using EventService.Infrastructure;
 using EventService.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
@@ -30,6 +31,7 @@ services.AddSerilog((s, lc) => lc
 services.AddOptions();
 services.Configure<JwtOptions>(configuration.GetSection("Jwt"));
 services.Configure<KafkaOptions>(configuration.GetSection(KafkaOptions.SectionName));
+services.Configure<CacheOptions>(configuration.GetSection(CacheOptions.SectionName));
 
 // Auth
 var jwtOptions = configuration.GetSection("Jwt").Get<JwtOptions>()
