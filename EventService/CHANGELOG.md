@@ -3,6 +3,24 @@
 Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версии — [SemVer](https://semver.org/lang/ru/).
 Изменения всей системы — в [корневом CHANGELOG.md](../CHANGELOG.md).
 
+## [0.10.0] — 2026-11-29
+
+### Добавлено
+
+- Redis-кеш (`StackExchange.Redis`): `ICacheService` в Application, `RedisCacheService` в Infrastructure, `IConnectionMultiplexer` — singleton в DI.
+- `GET /events/top` (без авторизации) и метод `IEventRepository.GetTopAsync`: сортировка по `(TotalSeats − AvailableSeats) / TotalSeats`.
+- Cache-Aside для `GET /events/{id}` (ключ `event:{id}`, TTL 300 с) и `GET /events/top` (ключ `events:top10`, TTL 60 с).
+- Настройки `Redis:ConnectionString`, `Redis:EventTtlSeconds`, `Redis:TopEventsTtlSeconds`; ключи кеша собраны в `CacheKeys`.
+- Юнит-тесты: `EventServiceCachingTests` (попадание, промах, инвалидация, порядок «база → кеш»), `BookingConfirmedHandlerCacheTests`,
+  `TopEventsRepositoryTests`, `RedisCacheServiceTests` (деградация без Redis).
+
+### Изменено
+
+- `PUT` и `DELETE /events/{id}` после сохранения в базу удаляют ключ `event:{id}`.
+- `BookingConfirmedHandler` после уменьшения мест удаляет ключ `event:{id}`.
+- Маршрут `GET /events/{id}` ограничен типом `guid` (`{id:guid}`), чтобы не конфликтовать с `/events/top`.
+- Версия сборки `EventService.Presentation` — `0.10.0`.
+
 ## [0.9.1] — 2026-11-26
 
 ### Исправлено
