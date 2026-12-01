@@ -6,7 +6,11 @@ using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.OpenApi;
+using OpenTelemetry.Metrics;
+using OpenTelemetry.Resources;
+using OpenTelemetry.Trace;
 using Serilog;
+using Serilog.Formatting.Compact;
 using Shared.Application.Options;
 using Shared.Presentation.FluentValidation;
 using Shared.Presentation.Middlewares;
@@ -24,7 +28,24 @@ var environment = builder.Environment;
 services.AddSerilog((s, lc) => lc
     .ReadFrom.Configuration(builder.Configuration)
     .ReadFrom.Services(s)
-);
+    .Enrich.FromLogContext()
+    .WriteTo.Console(new CompactJsonFormatter()));
+
+// Telemetry
+services.AddOpenTelemetry()
+    .ConfigureResource(r => r.AddService(serviceName: "user-service"))
+    .WithTracing(tracing => tracing
+        .AddAspNetCoreInstrumentation()
+        .AddHttpClientInstrumentation()
+        .AddEntityFrameworkCoreInstrumentation()
+        .AddOtlpExporter(o => o.Endpoint = new Uri(configuration["Otlp:Endpoint"]))
+    )
+    .WithMetrics(metrics =>
+    {
+        metrics.AddAspNetCoreInstrumentation();
+        metrics.AddRuntimeInstrumentation();
+        metrics.AddPrometheusExporter();
+    });
 
 // Options
 services.AddOptions();
@@ -114,6 +135,7 @@ if (environment.IsDevelopment())
     app.UseSwaggerUI();
 }
 
+app.MapPrometheusScrapingEndpoint();
 app.MapControllers();
 
 using (var scope = app.Services.CreateScope())
