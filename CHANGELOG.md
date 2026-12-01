@@ -6,6 +6,21 @@
 [UserService](UserService/CHANGELOG.md) · [EventService](EventService/CHANGELOG.md) · [BookingService](BookingService/CHANGELOG.md).
 Здесь записываются изменения всей системы: структура решения, общий код (`Shared`), Kafka-контракты, Docker и документация.
 
+## [0.10.0] — 2026-11-29
+
+Спринт 10: кеширование в Redis.
+
+### Добавлено
+
+- Redis в `docker-compose.yml` (`redis:7.2-alpine`, healthcheck); `event-service` получает `Redis__ConnectionString=redis:6379`.
+- `GET /events/top` — топ-10 событий по проценту проданных мест.
+- Кеширование в EventService (Cache-Aside): `event:{id}` с инвалидацией при записи и `events:top10` по TTL.
+- Раздел «Кеширование (Redis)» в README: стратегия, выбор TTL, поведение при недоступности Redis и при асинхронных изменениях.
+
+### Изменено
+
+- Обработчик `BookingConfirmed` после сохранения в базу инвалидирует кеш события.
+
 ## [0.9.1] — 2026-11-26
 
 Доработки по итогам ревью спринта 9.

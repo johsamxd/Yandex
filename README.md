@@ -12,6 +12,7 @@
 - [Поток данных BookingConfirmed](#поток-данных-bookingconfirmed)
 - [Запуск](#запуск)
 - [Проверка сценария целиком](#проверка-сценария-целиком)
+- [Кеширование (Redis)](#кеширование-redis)
 - [JWT и роли](#jwt-и-роли)
 - [Конфигурация](#конфигурация)
 - [Тесты](#тесты)
@@ -23,9 +24,10 @@
 | Компонент | Назначение | Порт на хосте | База данных |
 |---|---|---|---|
 | [**UserService**](UserService/README.md) | Регистрация, вход, выдача JWT | `5129` | `users-db` (PostgreSQL, `5433`) |
-| [**EventService**](EventService/README.md) | CRUD событий, учёт свободных мест, подписка на Kafka | `5128` | `events-db` (PostgreSQL, `5434`) |
+| [**EventService**](EventService/README.md) | CRUD событий, топ-10, учёт свободных мест, подписка на Kafka, кеш в Redis | `5128` | `events-db` (PostgreSQL, `5434`) |
 | [**BookingService**](BookingService/README.md) | Создание и отмена броней, публикация в Kafka | `5130` | `bookings-db` (PostgreSQL, `5435`) |
 | [**Shared**](Shared/) | Общий код: базовые типы, DTO, middleware, `Shared.Contracts` (контракт события и имя топика) | — | — |
+| Redis | Кеш сервиса Events (`event:{id}`, `events:top10`) | только внутри сети Docker (`redis:6379`) | — |
 | Kafka + Zookeeper | Брокер сообщений | `9092` (с хоста), `kafka:29092` (внутри Docker) | — |
 
 Swagger каждого сервиса: `http://localhost:<порт>/swagger` (в Docker сервисы стартуют в окружении `Development`).
@@ -55,6 +57,7 @@ flowchart LR
         P[KafkaBookingEventPublisher]
     end
 
+    R[(Redis)]
     UDB[(users-db)]
     EDB[(events-db)]
     BDB[(bookings-db)]
@@ -65,6 +68,7 @@ flowchart LR
     Client -->|JWT| B
     U --- UDB
     E --- EDB
+    E -. кеш .- R
     B --- BDB
     B --> BG --> P -->|BookingConfirmed| K
     K -->|BookingConfirmed| C --> E
@@ -150,7 +154,7 @@ cd Yandex
 docker compose up --build
 ```
 
-Поднимутся Zookeeper, Kafka, три базы PostgreSQL и три сервиса (миграции применяются автоматически при старте).
+Поднимутся Zookeeper, Kafka, Redis, три базы PostgreSQL и три сервиса (миграции применяются автоматически при старте).
 Когда в логах появится `Subscribed to booking-confirmed`, система готова:
 
 - UserService — <http://localhost:5129/swagger>
@@ -162,8 +166,8 @@ docker compose up --build
 ### Локально (сервисы через `dotnet run`, инфраструктура в Docker)
 
 ```bash
-# только Kafka, Zookeeper и базы
-docker compose up -d zookeeper kafka users-db events-db bookings-db
+# только Kafka, Zookeeper, Redis и базы
+docker compose up -d zookeeper kafka redis users-db events-db bookings-db
 
 dotnet run --project UserService/UserService.Presentation
 dotnet run --project EventService/EventService.Presentation
@@ -232,6 +236,97 @@ docker exec -it eventapi-kafka kafka-console-consumer --bootstrap-server localho
   --topic booking-confirmed --from-beginning --property print.key=true
 ```
 
+## Кеширование (Redis)
+
+EventService кеширует чтение в Redis по паттерну **Cache-Aside**: сначала кеш, при промахе — база и запись результата в кеш с TTL.
+Абстракция `ICacheService` (Get / Set с TTL / Remove) определена в Application, реализация `RedisCacheService` на
+`StackExchange.Redis` — в Infrastructure. Клиент Redis (`IConnectionMultiplexer`) — потокобезопасный и тяжёлый, поэтому
+зарегистрирован в DI **как singleton**. Все ключи собраны в одном месте — `CacheKeys`.
+
+| Что | Ключ | TTL (конфигурация) | Как актуализируется |
+|---|---|---|---|
+| Событие по id — `GET /events/{id}` | `event:{id}` | 5 мин (`Redis:EventTtlSeconds`) | **Инвалидация при записи** + TTL как страховка |
+| Топ-10 — `GET /events/top` | `events:top10` | 1 мин (`Redis:TopEventsTtlSeconds`) | **Только по TTL** |
+
+`GET /events/top` (без авторизации) возвращает 10 событий с наибольшим процентом проданных мест:
+`(total_seats - available_seats) / total_seats`. События с `total_seats = 0` пропускаются, при равенстве порядок
+определяют дата начала и id. Запрос выполняется одним SQL с сортировкой на стороне PostgreSQL.
+
+### Стратегия для события: инвалидация при записи
+
+При `PUT /events/{id}`, `DELETE /events/{id}` и при обработке `BookingConfirmed` из Kafka ключ `event:{id}` **удаляется**;
+следующий читающий запрос идёт в базу и прогревает кеш свежими данными. Почему не «обновление при записи»:
+
+- **Меньше дублирования и ошибок.** Запись в кеш потребовала бы в каждом месте записи собирать актуальный `EventDto`;
+  удалить ключ достаточно знать только `id`. Это особенно важно для Kafka-обработчика, который меняет всего одно поле.
+- **Нет гонки «последняя запись победила».** Если два писателя одновременно обновляют кеш, в нём может остаться
+  старое значение. Удаление безопасно: худший исход — лишний промах.
+- **Удаление события** — это просто удаление ключа, отдельной логики не нужно.
+- Событие читают гораздо чаще, чем меняют, поэтому цена одного промаха после записи ничтожна.
+
+**Порядок операций: сначала база, потом кеш.** Сервис сохраняет изменения (`SaveChanges`) и только затем удаляет ключ.
+Если выполнение оборвётся между шагами, база останется актуальной, а кеш устареет не дольше, чем на TTL. Обратный порядок
+опасен: после удаления ключа, но до записи в базу, читатель успел бы прогреть кеш **старым** значением.
+
+Дополнительно:
+
+- **Создание события** кеш не трогает: ключа `event:{id}` ещё нет, а ответ «не найдено» не кешируется
+  (иначе созданное позже событие «не нашлось» бы до конца TTL).
+- **Асинхронные изменения.** `BookingConfirmedHandler` (подписчик Kafka) уменьшает `available_seats`, поэтому после
+  `SaveChanges` он инвалидирует `event:{id}` — без этого `GET /events/{id}` показывал бы устаревшее число мест до конца TTL.
+  Обработчик пропускает дубликаты и «плохие» сообщения *до* изменения данных, поэтому кеш сбрасывается только при реальном изменении.
+- **Топ-10 не инвалидируется** ни при записи, ни при бронировании: это рейтинговый агрегат, небольшое устаревание
+  некритично, а инвалидация при каждой брони сводила бы кеш на нет и нагружала базу в самый популярный момент.
+
+### Выбор TTL
+
+- **`events:top10` — 60 секунд.** Это самый горячий запрос (главная страница, без авторизации). При любой нагрузке в базу
+  уходит не больше одного запроса в минуту, а рейтинг за минуту почти не меняется.
+- **`event:{id}` — 300 секунд.** Актуальность обеспечивает инвалидация, а TTL — страховка на случай, если инвалидация не
+  сработала (Redis был недоступен в момент записи). Это верхняя граница устаревания; она же освобождает память от
+  событий, которые давно никто не читает.
+
+Оба значения и строка подключения вынесены в конфигурацию (секция `Redis`) и переопределяются переменными окружения.
+
+### Поведение при недоступности Redis
+
+Кеш — оптимизация, а не источник истины, поэтому сервис **деградирует без ошибки для клиента**:
+
+- клиент создаётся с `AbortOnConnectFail = false`: приложение стартует и без Redis, а подключение восстанавливается в фоне;
+- `RedisCacheService` перехватывает **любую** ошибку, логирует её на уровне `Warning` и не пробрасывает: чтение
+  превращается в промах (запрос идёт в базу), запись и удаление пропускаются; повреждённый JSON тоже считается промахом;
+- пока соединение разорвано, обращения к Redis не выполняются вовсе (быстрый отказ), таймауты короткие (1–2 с);
+- если Redis был недоступен в момент записи и ключ не удалось инвалидировать, устаревшая запись живёт не дольше TTL (5 минут) —
+  осознанный компромисс в пользу доступности.
+
+### Ограничения
+
+- Классическая гонка Cache-Aside: читатель может прочитать старые данные из базы, а записать их в кеш уже *после*
+  инвалидации. Окно очень узкое, а устаревание ограничено TTL.
+- Нет защиты от «лавины» (cache stampede): когда ключ `events:top10` истекает, несколько параллельных запросов могут одновременно пойти в базу.
+- Не кешируется список `GET /events` (комбинаций фильтров и страниц слишком много).
+- Redis развёрнут в одном экземпляре без персистентности: после перезапуска кеш просто прогревается заново.
+
+### Как проверить
+
+```bash
+docker compose up --build
+
+curl http://localhost:5128/events/top                          # промах → база → кеш
+docker exec -it eventapi-redis redis-cli keys '*'              # events:top10, event:<id>
+docker exec -it eventapi-redis redis-cli ttl events:top10      # сколько секунд осталось
+
+curl http://localhost:5128/events/$EVENT_ID                    # первый запрос — промах, дальше — из кеша
+docker exec -it eventapi-redis redis-cli get event:$EVENT_ID
+
+# изменили событие → ключ удалён (PUT с токеном админа)
+docker exec -it eventapi-redis redis-cli exists event:$EVENT_ID   # 0
+
+# работа без Redis: запросы продолжают работать, в логах event-service — Warning
+docker compose stop redis
+curl http://localhost:5128/events/top                          # 200 OK
+```
+
 ## JWT и роли
 
 Токен выдаёт **только UserService** (`POST /auth/login`). EventService и BookingService проверяют тот же токен, поэтому
@@ -268,6 +363,8 @@ docker exec -it eventapi-kafka kafka-console-consumer --bootstrap-server localho
 | `ConnectionStrings__DefaultConnection` | все | Строка подключения к **своей** базе | `Host=events-db;Port=5432;Database=events;...` |
 | `Jwt__Secret`, `Jwt__Issuer`, `Jwt__Audience` | все | Общие параметры JWT | см. `x-jwt-env` |
 | `AdminSeed__Login`, `AdminSeed__Password` | Users | Первый администратор (создаётся при старте, если его нет) | `admin` / `admin123` (`ADMIN_LOGIN`, `ADMIN_PASSWORD`) |
+| `Redis__ConnectionString` | Events | Подключение к Redis | `redis:6379` |
+| `Redis__EventTtlSeconds` / `Redis__TopEventsTtlSeconds` | Events | TTL кеша события и топ-10 | `300` / `60` |
 | `Kafka__BootstrapServers` | Events, Bookings | Адрес брокера | `kafka:29092` |
 | `Kafka__ConsumerGroup` | Events | Группа потребителей | `event-service` |
 | `Kafka__TopicPartitions` / `Kafka__TopicReplicationFactor` | Events | Параметры создаваемого топика | `3` / `1` |
@@ -283,7 +380,8 @@ docker exec -it eventapi-kafka kafka-console-consumer --bootstrap-server localho
 dotnet test --solution Yandex.slnx
 ```
 
-- **Юнит-тесты** (`*.UnitTests`) используют InMemory-провайдер EF Core и не требуют внешних сервисов:
+- **Юнит-тесты** (`*.UnitTests`) используют InMemory-провайдер EF Core и не требуют внешних сервисов (Redis и Kafka в них
+  подменены заглушками). В EventService отдельно покрыто кеширование: попадание, промах, инвалидация и порядок «сначала база, потом кеш»:
   логика пользователей и хеширование паролей (UserService), лимит броней / отмена / доступ к чужой брони и публикация
   `BookingConfirmed` после сохранения статуса (BookingService).
   В EventService — `BookingConfirmedHandlerTests`: уменьшение мест, повторная доставка (идемпотентность), событие не
@@ -295,7 +393,7 @@ dotnet test --solution Yandex.slnx
 
 ```text
 .
-├── docker-compose.yml        # Zookeeper, Kafka, 3 БД и 3 сервиса
+├── docker-compose.yml        # Zookeeper, Kafka, Redis, 3 БД и 3 сервиса
 ├── Yandex.slnx               # решение со всеми проектами
 ├── Shared/
 │   ├── Shared.Domain/        # базовая сущность, исключения, роли

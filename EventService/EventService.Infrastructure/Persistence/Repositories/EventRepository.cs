@@ -25,6 +25,18 @@ public class EventRepository(AppDbContext context) : IEventRepository
             .ToListAsync(cancellationToken);
     }
 
+    public async Task<IReadOnlyList<Event>> GetTopAsync(int count, CancellationToken cancellationToken = default)
+    {
+        return await _set
+            .Where(e => e.TotalSeats > 0)
+            .OrderByDescending(e => (double)(e.TotalSeats - e.AvailableSeats) / e.TotalSeats)
+            .ThenBy(e => e.StartAt)
+            .ThenBy(e => e.Id)
+            .Take(count)
+            .AsNoTracking()
+            .ToListAsync(cancellationToken);
+    }
+
     public async Task<int> CountAsync(EventQuery filter, CancellationToken cancellationToken = default) =>
         await BuildQuery(filter).CountAsync(cancellationToken);
 

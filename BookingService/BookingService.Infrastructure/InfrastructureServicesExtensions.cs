@@ -19,8 +19,6 @@ public static class InfrastructureServicesExtensions
             options.UseNpgsql(configuration.GetConnectionString("DefaultConnection")));
         services.AddScoped<IUnitOfWork, UnitOfWork>();
         services.AddScoped<IBookingRepository, BookingRepository>();
-        
-        services.AddSingleton<IBookingEventPublisher, KafkaBookingEventPublisher>();
 
         // Kafka-продюсер — singleton: создаётся один раз и освобождается (IDisposable) при остановке приложения
         services.AddSingleton<IBookingEventPublisher, KafkaBookingEventPublisher>();
