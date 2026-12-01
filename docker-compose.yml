@@ -137,6 +137,7 @@ services:
       AdminSeed__Login: ${ADMIN_LOGIN:-admin}
       AdminSeed__Password: ${ADMIN_PASSWORD:-admin123}
       ConnectionStrings__DefaultConnection: Host=users-db;Port=5432;Database=users;Username=postgres;Password=postgres
+      Otlp__Endpoint: http://jaeger:4317
     ports:
       - "5129:8080"
 
@@ -160,6 +161,7 @@ services:
       Kafka__BootstrapServers: kafka:29092
       Kafka__ConsumerGroup: event-service
       Redis__ConnectionString: redis:6379
+      Otlp__Endpoint: http://jaeger:4317
     ports:
       - "5128:8080"
 
@@ -178,10 +180,40 @@ services:
       ASPNETCORE_ENVIRONMENT: Development
       ConnectionStrings__DefaultConnection: Host=bookings-db;Port=5432;Database=bookings;Username=postgres;Password=postgres
       Kafka__BootstrapServers: kafka:29092
+      Otlp__Endpoint: http://jaeger:4317
     ports:
       - "5130:8080"
+        
+    # ─────────────────────────── Базы данных (по одной на сервис) ───────────────────────────
+  prometheus:
+    image: prom/prometheus:v2.51.0
+    container_name: eventapi-prometheus
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.56
+    container_name: eventapi-jaeger
+    ports:
+      - "16686:16686"   # UI
+      - "4317:4317"     # OTLP gRPC
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+
+  grafana:
+    image: grafana/grafana:10.4.2
+    container_name: eventapi-grafana
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    volumes:
+      - grafana-data:/var/lib/grafana
 
 volumes:
   users-db-data:
   events-db-data:
   bookings-db-data:
+  grafana-data:
