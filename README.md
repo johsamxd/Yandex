@@ -13,6 +13,7 @@
 - [Запуск](#запуск)
 - [Проверка сценария целиком](#проверка-сценария-целиком)
 - [Кеширование (Redis)](#кеширование-redis)
+- [Наблюдаемость](#наблюдаемость-opentelemetry-prometheus-jaeger-grafana)
 - [JWT и роли](#jwt-и-роли)
 - [Конфигурация](#конфигурация)
 - [Тесты](#тесты)
@@ -27,6 +28,9 @@
 | [**EventService**](EventService/README.md) | CRUD событий, топ-10, учёт свободных мест, подписка на Kafka, кеш в Redis | `5128` | `events-db` (PostgreSQL, `5434`) |
 | [**BookingService**](BookingService/README.md) | Создание и отмена броней, публикация в Kafka | `5130` | `bookings-db` (PostgreSQL, `5435`) |
 | [**Shared**](Shared/) | Общий код: базовые типы, DTO, middleware, `Shared.Contracts` (контракт события и имя топика) | — | — |
+| Prometheus | Метрики всех сервисов (`/metrics`) | `9090` | — |
+| Jaeger | Трейсы (HTTP + SQL), OTLP gRPC | UI `16686`, OTLP `4317` | — |
+| Grafana | Дашборд latency / throughput / error rate | `3000` (`admin` / `admin`) | том `grafana-data` |
 | Redis | Кеш сервиса Events (`event:{id}`, `events:top10`) | только внутри сети Docker (`redis:6379`) | — |
 | Kafka + Zookeeper | Брокер сообщений | `9092` (с хоста), `kafka:29092` (внутри Docker) | — |
 
@@ -154,9 +158,10 @@ cd Yandex
 docker compose up --build
 ```
 
-Поднимутся Zookeeper, Kafka, Redis, три базы PostgreSQL и три сервиса (миграции применяются автоматически при старте).
+Поднимутся Zookeeper, Kafka, Redis, три базы PostgreSQL, три сервиса и стек наблюдаемости (Prometheus, Jaeger, Grafana) (миграции применяются автоматически при старте).
 Когда в логах появится `Subscribed to booking-confirmed`, система готова:
 
+- Grafana — <http://localhost:3000> (`admin` / `admin`), Prometheus — <http://localhost:9090>, Jaeger — <http://localhost:16686>
 - UserService — <http://localhost:5129/swagger>
 - EventService — <http://localhost:5128/swagger>
 - BookingService — <http://localhost:5130/swagger>
@@ -327,6 +332,166 @@ docker compose stop redis
 curl http://localhost:5128/events/top                          # 200 OK
 ```
 
+## Наблюдаемость (OpenTelemetry, Prometheus, Jaeger, Grafana)
+
+Все три сервиса отдают телеметрию трёх видов: **метрики**, **трейсы** и **структурированные логи**.
+
+| Инструмент | Зачем | Где настроен |
+|---|---|---|
+| **OpenTelemetry SDK** | Единый способ собрать метрики и трейсы: автоинструментация ASP.NET Core (входящие HTTP), `HttpClient` (исходящие HTTP), EF Core (SQL-запросы) и метрики рантайма .NET | `Program.cs` каждого сервиса (`AddOpenTelemetry()`) |
+| **Prometheus** | Хранит метрики; раз в 15 с опрашивает `/metrics` каждого сервиса | [`prometheus.yml`](prometheus.yml) |
+| **Jaeger** | Хранит и показывает трейсы (цепочка спанов: HTTP-запрос → SQL-запросы). Сервисы отправляют их по OTLP gRPC | `Otlp:Endpoint` |
+| **Grafana** | Дашборд: latency, throughput, error rate, рантайм .NET. Источник данных и дашборд подключаются автоматически | [`grafana/`](grafana) |
+| **Serilog** (`CompactJsonFormatter`) | Логи — одна строка = один JSON-объект | `Program.cs`, секция `Serilog` |
+
+```mermaid
+flowchart LR
+    subgraph Apps[Сервисы]
+        U[user-service]
+        E[event-service]
+        B[booking-service]
+    end
+    P[(Prometheus)]
+    J[Jaeger]
+    G[Grafana]
+
+    P -->|"scrape GET /metrics, каждые 15 с"| U
+    P --> E
+    P --> B
+    U -->|"OTLP gRPC :4317 (трейсы)"| J
+    E --> J
+    B --> J
+    G -->|PromQL| P
+    Apps -->|"JSON-логи в stdout"| L[(docker compose logs)]
+```
+
+### Адреса
+
+| Компонент | Адрес | Примечание |
+|---|---|---|
+| **Prometheus** | <http://localhost:9090> | Status → Targets — состояние сбора метрик |
+| **Jaeger UI** | <http://localhost:16686> | в поле *Service* выберите сервис |
+| **Grafana** | <http://localhost:3000> | логин `admin`, пароль `admin` (только для учебного стенда) |
+| Метрики сервисов | <http://localhost:5129/metrics> (users), <http://localhost:5128/metrics> (events), <http://localhost:5130/metrics> (bookings) | формат Prometheus |
+| OTLP gRPC (приём трейсов) | `localhost:4317` (внутри Docker — `jaeger:4317`) | |
+
+Имена сервисов (ресурс OpenTelemetry `service.name`, они же видны в Jaeger): `user-service`, `event-service`, `booking-service`.
+В Prometheus метки `job` совпадают с именами сервисов в `docker-compose.yml`.
+
+### Запуск стека
+
+```bash
+docker compose up --build
+```
+
+Одной командой поднимается и приложение, и мониторинг (Prometheus, Jaeger, Grafana). Только мониторинг:
+`docker compose up -d prometheus jaeger grafana`. Если сервисы запускаются локально через `dotnet run`, а не в Docker,
+Prometheus в контейнере до них не достучится по `*-service:8080` — для локального режима используйте полный `docker compose up`.
+
+### Как проверить
+
+1. **Метрики сервисов.** Откройте `http://localhost:5128/metrics` (и `5129`, `5130`) — в ответе строки вида
+   `http_server_request_duration_seconds_bucket{...}`.
+2. **Prometheus.** Status → Targets: все три цели `user-service`, `event-service`, `booking-service` в состоянии **UP**.
+3. **Нагрузка** (метрик и трейсов нет, пока нет запросов):
+
+   ```bash
+   # bash
+   for i in $(seq 1 200); do curl -s -o /dev/null http://localhost:5128/events/top; done
+   ```
+
+   ```powershell
+   # PowerShell
+   1..200 | ForEach-Object { curl.exe -s -o NUL http://localhost:5128/events/top }
+   ```
+
+   Чтобы увидеть 4xx/5xx, добавьте запросы к несуществующим данным: `curl -i http://localhost:5128/events/00000000-0000-0000-0000-000000000001` (404).
+   Чтобы в дашборде появились все сервисы, пройдите [сценарий проверки](#проверка-сценария-целиком): вход, создание события, бронь.
+4. **Jaeger.** <http://localhost:16686> → *Service* = `event-service` → *Find Traces*. В трейсе `GET events/{id:guid}` видны спан входящего HTTP-запроса
+   и вложенные спаны SQL-запросов к PostgreSQL (EF Core). Аналогично для `user-service` (`POST auth/login`) и `booking-service` (`POST bookings`).
+5. **Grafana.** <http://localhost:3000> → Dashboards → папка **EventAPI** → **EventAPI — Services Overview**.
+6. **Логи.** `docker compose logs event-service` — каждая строка является JSON-объектом.
+
+### Метрики
+
+Все метрики HTTP собирает автоинструментация ASP.NET Core (экспортёр Prometheus переводит точки в подчёркивания и добавляет единицу измерения):
+
+| Метрика | Что показывает | Для чего |
+|---|---|---|
+| `http_server_request_duration_seconds_bucket` / `_sum` / `_count` | Гистограмма длительности запросов | **Latency** (`histogram_quantile`), **throughput** (`rate(..._count)`), **error rate** (по метке `http_response_status_code`) |
+| `http_server_active_requests` | Запросы, обрабатываемые прямо сейчас | Нагрузка, «застрявшие» запросы |
+| `dotnet_gc_collections_total`, `dotnet_process_memory_working_set_bytes`, `dotnet_thread_pool_thread_count` и др. | Рантайм .NET: сборки мусора, память, пул потоков | Утечки памяти, исчерпание потоков |
+
+Полезные метки: `job` (сервис), `http_route` (шаблон маршрута, например `events/{id:guid}`), `http_request_method`, `http_response_status_code`.
+Имена runtime-метрик зависят от версии пакета `OpenTelemetry.Instrumentation.Runtime`: в старых версиях они начинаются с `process_runtime_dotnet_...`.
+Дашборд использует оба варианта; если панели рантайма пусты, найдите нужное имя на `/metrics` и поправьте запрос.
+
+### Дашборд Grafana
+
+Дашборд [`grafana/dashboards/eventapi-overview.json`](grafana/dashboards/eventapi-overview.json) создаётся автоматически
+(**provisioning**: источник данных `Prometheus` и сам дашборд лежат в репозитории, вручную ничего настраивать не нужно).
+Вверху — переменная **Сервис** (можно выбрать один или несколько).
+
+| Блок | Панели | Запрос (суть) |
+|---|---|---|
+| Обзор | Throughput, Error rate (5xx), Latency p95, Active requests | `sum(rate(http_server_request_duration_seconds_count[..]))`; доля 5xx; `histogram_quantile(0.95, ...)`; `sum(http_server_active_requests)` |
+| Throughput и нагрузка | req/s по сервисам, Active requests по сервисам | `sum by (job) (rate(..._count[..]))`, `sum by (job) (http_server_active_requests)` |
+| Latency | p50 / p95 / p99; p95 по сервисам | `histogram_quantile(0.5 / 0.95 / 0.99, sum by (le) (rate(..._bucket[..])))` |
+| Ошибки | Error rate по сервисам; запросы по кодам ответа | отношение `rate(..._count{http_response_status_code=~"5.."})` к общему `rate(..._count)` |
+| Эндпоинты | Throughput и latency p95 по `http_route` | `sum by (job, http_route) (...)` |
+| Рантайм .NET | GC, память, потоки пула | `dotnet_gc_collections_total`, `dotnet_process_memory_working_set_bytes`, `dotnet_thread_pool_thread_count` |
+
+Определения: **throughput** — число запросов в секунду; **latency** — перцентили длительности запроса (p95 = 95 % запросов быстрее этого значения);
+**error rate** — доля ответов с кодом 5xx (ответы 4xx — ошибки клиента, в error rate не входят).
+Даже без пользовательского трафика графики не пустые: Prometheus каждые 15 с сам обращается к `/metrics`, и эти запросы тоже попадают в метрики.
+
+**Как изменить дашборд.** Правьте панели в интерфейсе (provisioning разрешает сохранение: `allowUiUpdates: true`), затем
+*Dashboard → Share → Export → Export for sharing externally → Save to file* и замените `grafana/dashboards/eventapi-overview.json` (Grafana подхватывает файл раз в 30 с).
+
+**Как создать дашборд вручную** (без provisioning): *Connections → Data sources → Add → Prometheus*, URL `http://prometheus:9090`;
+*Dashboards → New → New dashboard → Add visualization*, затем запросы:
+
+| Панель | Запрос PromQL |
+|---|---|
+| Latency p95 (также 0.5 и 0.99) | `histogram_quantile(0.95, sum by (le, job) (rate(http_server_request_duration_seconds_bucket[$__rate_interval])))` |
+| Active requests | `sum by (job) (http_server_active_requests)` |
+| Throughput (RPS) | `sum by (job) (rate(http_server_request_duration_seconds_count[$__rate_interval]))` |
+| Error rate | `sum by (job) (rate(http_server_request_duration_seconds_count{http_response_status_code=~"5.."}[$__rate_interval])) / sum by (job) (rate(http_server_request_duration_seconds_count[$__rate_interval]))` |
+
+### Структурированные логи
+
+Serilog пишет в консоль в формате `CompactJsonFormatter`: каждая строка — отдельный JSON-объект, поэтому логи легко собирать и фильтровать.
+
+```json
+{"@t":"2026-12-01T09:00:00.1234567Z","@mt":"Reserved {Seats} seat(s) for event {EventId} (booking {BookingId}); {Available} left","Seats":1,"EventId":"3f8c9a2b-...","BookingId":"7a8b9c0d-...","Available":9,"SourceContext":"EventService.Application.Services.BookingConfirmedHandler"}
+```
+
+| Поле | Значение |
+|---|---|
+| `@t` | время события (UTC) |
+| `@mt` | шаблон сообщения (значения параметров лежат в отдельных полях — `Seats`, `EventId`, …) |
+| `@l` | уровень; для `Information` поле опускается |
+| `@x` | текст исключения (если есть) |
+| `SourceContext` | источник — класс, который записал сообщение |
+
+Уровни настраиваются секцией `Serilog:MinimumLevel` (по умолчанию `Information`, для `Microsoft` и `System` — `Warning`). Пример разбора:
+`docker compose logs --no-log-prefix event-service | jq 'select(.["@l"] == "Warning")'`.
+
+### Конфигурация
+
+| Ключ | Описание | По умолчанию (в Docker) |
+|---|---|---|
+| `Otlp:Endpoint` | Адрес OTLP-приёмника трейсов (Jaeger) | `http://localhost:4317` (`http://jaeger:4317`, переменная `Otlp__Endpoint`) |
+| `Serilog:MinimumLevel:Default` | Минимальный уровень логов | `Information` |
+| `Serilog:MinimumLevel:Override:Microsoft` / `System` | Уровни для библиотечных пространств имён | `Warning` |
+
+### Ограничения
+
+- Контекст трассировки **не передаётся через Kafka**: путь «бронь подтверждена → места уменьшились» виден как два отдельных трейса (в `booking-service` и в `event-service`).
+- Логи только в `stdout` контейнеров: централизованного сбора (Loki, ELK) нет.
+- Prometheus и Jaeger (all-in-one) хранят данные в памяти/контейнере — после пересоздания контейнеров история теряется; Grafana хранит настройки в томе `grafana-data`.
+- Пароль Grafana `admin / admin` — только для учебного стенда.
+
 ## JWT и роли
 
 Токен выдаёт **только UserService** (`POST /auth/login`). EventService и BookingService проверяют тот же токен, поэтому
@@ -365,6 +530,7 @@ curl http://localhost:5128/events/top                          # 200 OK
 | `AdminSeed__Login`, `AdminSeed__Password` | Users | Первый администратор (создаётся при старте, если его нет) | `admin` / `admin123` (`ADMIN_LOGIN`, `ADMIN_PASSWORD`) |
 | `Redis__ConnectionString` | Events | Подключение к Redis | `redis:6379` |
 | `Redis__EventTtlSeconds` / `Redis__TopEventsTtlSeconds` | Events | TTL кеша события и топ-10 | `300` / `60` |
+| `Otlp__Endpoint` | все | OTLP-приёмник трейсов (Jaeger) | `http://jaeger:4317` |
 | `Kafka__BootstrapServers` | Events, Bookings | Адрес брокера | `kafka:29092` |
 | `Kafka__ConsumerGroup` | Events | Группа потребителей | `event-service` |
 | `Kafka__TopicPartitions` / `Kafka__TopicReplicationFactor` | Events | Параметры создаваемого топика | `3` / `1` |
@@ -393,7 +559,11 @@ dotnet test --solution Yandex.slnx
 
 ```text
 .
-├── docker-compose.yml        # Zookeeper, Kafka, Redis, 3 БД и 3 сервиса
+├── docker-compose.yml        # Zookeeper, Kafka, Redis, 3 БД, 3 сервиса, Prometheus, Jaeger, Grafana
+├── prometheus.yml            # какие сервисы и как опрашивает Prometheus
+├── grafana/
+│   ├── provisioning/         # автоподключение источника данных и дашбордов
+│   └── dashboards/           # JSON дашборда «EventAPI — Services Overview»
 ├── Yandex.slnx               # решение со всеми проектами
 ├── Shared/
 │   ├── Shared.Domain/        # базовая сущность, исключения, роли

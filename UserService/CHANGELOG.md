@@ -3,6 +3,15 @@
 Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версии — [SemVer](https://semver.org/lang/ru/).
 Изменения всей системы — в [корневом CHANGELOG.md](../CHANGELOG.md).
 
+## [0.10.0] — 2026-12-01
+
+### Добавлено
+
+- OpenTelemetry: трейсы (входящие и исходящие HTTP, EF Core/SQL) в Jaeger по OTLP, метрики ASP.NET Core и рантайма .NET на `/metrics` (Prometheus); имя ресурса `user-service`.
+- Структурированные JSON-логи (Serilog, `CompactJsonFormatter`), настройки `Otlp:Endpoint` и `Serilog` в `appsettings.json`.
+- Сервис добавлен в `prometheus.yml`; в `docker-compose.yml` передаётся `Otlp__Endpoint`.
+- Раздел «Наблюдаемость» в `README.md` сервиса.
+
 ## [0.9.1] — 2026-11-26
 
 ### Добавлено
